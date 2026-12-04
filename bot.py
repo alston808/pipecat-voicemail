@@ -1,5 +1,7 @@
 import os
+import re
 import json
+import asyncio
 import httpx
 from datetime import datetime
 from typing import AsyncGenerator
@@ -111,12 +113,17 @@ class FishWithPocketFallbackTTS(TTSService):
     async def run_tts(
         self, text: str, context_id: str
     ) -> AsyncGenerator[Frame, None]:
+        # Strip asterisk stage directions (e.g. *waits*) and stray quotes before speaking
+        cleaned = re.sub(r"\*[^*]+\*", "", text).strip().strip('"').strip()
+        if not cleaned:
+            return
+
         yield TTSStartedFrame(context_id=context_id)
         streamed = False
 
         if self.fish_key:
             try:
-                async for pcm_bytes in self._stream_fish(text):
+                async for pcm_bytes in self._stream_fish(cleaned):
                     streamed = True
                     yield TTSAudioRawFrame(
                         audio=pcm_bytes,
@@ -129,7 +136,7 @@ class FishWithPocketFallbackTTS(TTSService):
 
         if not streamed:
             try:
-                async for pcm_bytes in self._stream_pocket(text):
+                async for pcm_bytes in self._stream_pocket(cleaned):
                     yield TTSAudioRawFrame(
                         audio=pcm_bytes,
                         sample_rate=24000,
@@ -143,9 +150,109 @@ class FishWithPocketFallbackTTS(TTSService):
         yield TTSStoppedFrame(context_id=context_id)
 
 
-# --- 2. Agentic Voicemail Tool & Brevo Email Delivery ---
-async def send_voicemail_email(record: dict) -> None:
-    """Send a saved voicemail record to Alston via Brevo's transactional email API."""
+# --- 2. Telnyx Number Lookup, Debt Collector Detection & Brevo Email ---
+DATA_DIR = os.getenv("DATA_DIR", "data").strip()
+LOOKUP_CACHE_PATH = os.path.join(DATA_DIR, "lookup_cache.json")
+DEBT_COLLECTORS_PATH = os.path.join(DATA_DIR, "debt_collectors.json")
+PRANK_LOG_PATH = os.path.join(DATA_DIR, "prank_transcripts.jsonl")
+MAX_PRANK_SECS = int(os.getenv("MAX_PRANK_SECS", "240"))
+
+COLLECTOR_CNAM_RE = re.compile(
+    r"\b("
+    r"MCM|PRA\s*GROUP|ERC|IC\s*SYSTEM|MIDLAND|PORTFOLIO|CAVALRY|LVNV|ENCORE|"
+    r"RECEIVABLES|RECOVERY|RESOLUTIONS|COLLECT(?:ION|IONS|OR)?|CREDIT|"
+    r"ASSET\s*ACCEPT|FINANCIAL|REVENUE|BUREAU|CONVERGENT|RADIUS|"
+    r"TRUEACCORD|SEQUOUM|PROCOLLECT|TRANSWORLD|AFNI|GC\s*SERVICES|"
+    r"WAKEFIELD|ALLIANCE\s*ONE|NCO"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _load_json(path: str) -> dict:
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _save_json(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def _append_jsonl(path: str, record: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def _mark_debt_collector(phone: str, agency: str, reason: str) -> None:
+    collectors = _load_json(DEBT_COLLECTORS_PATH)
+    collectors[phone] = {
+        "agency": agency,
+        "reason": reason,
+        "flagged_at": datetime.now().isoformat(),
+    }
+    _save_json(DEBT_COLLECTORS_PATH, collectors)
+
+
+async def lookup_caller(phone: str) -> dict:
+    """Check local collector list, lookup cache, and Telnyx Number Lookup API."""
+    if not phone or phone == "Unknown":
+        return {"is_collector": False, "cnam": "", "carrier_type": "", "reason": ""}
+
+    collectors = _load_json(DEBT_COLLECTORS_PATH)
+    if phone in collectors:
+        info = collectors[phone]
+        return {
+            "is_collector": True,
+            "cnam": info.get("agency", ""),
+            "carrier_type": "",
+            "reason": f"Previously flagged: {info.get('reason', 'debt collector')}",
+        }
+
+    cache = _load_json(LOOKUP_CACHE_PATH)
+    if phone in cache:
+        return cache[phone]
+
+    api_key = os.getenv("TELNYX_API_KEY", "").strip()
+    if not api_key:
+        return {"is_collector": False, "cnam": "", "carrier_type": "", "reason": ""}
+
+    result = {"is_collector": False, "cnam": "", "carrier_type": "", "reason": ""}
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(
+                f"https://api.telnyx.com/v2/number_lookup/{phone}",
+                params=[("type", "carrier"), ("type", "caller-name")],
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            if resp.status_code == 200:
+                data = resp.json().get("data", {})
+                cnam = (data.get("caller_name") or {}).get("caller_name") or ""
+                carrier_type = (data.get("carrier") or {}).get("type") or ""
+                match = COLLECTOR_CNAM_RE.search(cnam)
+                result = {
+                    "is_collector": bool(match),
+                    "cnam": cnam,
+                    "carrier_type": carrier_type,
+                    "reason": f"CNAM matched '{match.group(0)}'" if match else "",
+                }
+                cache[phone] = result
+                _save_json(LOOKUP_CACHE_PATH, cache)
+                if result["is_collector"]:
+                    _mark_debt_collector(phone, cnam, result["reason"])
+    except Exception as e:
+        print(f"[LOOKUP] Telnyx lookup failed for {phone}: {e}")
+
+    return result
+
+
+async def send_email(subject: str, text_content: str) -> None:
+    """Send an email to Alston via Brevo's transactional email API."""
     api_key = os.getenv("BREVO_API_KEY", "").strip()
     if not api_key:
         print("[EMAIL] BREVO_API_KEY not set; skipping email delivery.")
@@ -153,24 +260,12 @@ async def send_voicemail_email(record: dict) -> None:
 
     sender_email = os.getenv("VOICEMAIL_EMAIL_FROM", "noreply@alstonalbarado.tech").strip()
     to_email = os.getenv("VOICEMAIL_EMAIL_TO", "alston.albarado@gmail.com").strip()
-    urgency = str(record.get("urgency", "normal")).upper()
-    caller_name = record.get("caller_name", "Unknown")
-    caller_id = record.get("caller_id", "Unknown")
 
     payload = {
-        "sender": {"name": "Alston's AI Voicemail", "email": sender_email},
+        "sender": {"name": "Alston's AI Line", "email": sender_email},
         "to": [{"email": to_email}],
-        "subject": f"[{urgency}] Voicemail from {caller_name} ({caller_id})",
-        "textContent": (
-            f"New Voicemail\n"
-            f"-------------\n"
-            f"From: {caller_name}\n"
-            f"Caller ID: {caller_id}\n"
-            f"Callback Number: {record.get('callback_number', caller_id)}\n"
-            f"Urgency: {record.get('urgency', 'normal')}\n"
-            f"Time: {record.get('timestamp', '')}\n\n"
-            f"Summary:\n{record.get('summary', '')}\n"
-        ),
+        "subject": subject,
+        "textContent": text_content,
     }
 
     try:
@@ -185,9 +280,27 @@ async def send_voicemail_email(record: dict) -> None:
                 json=payload,
             )
             resp.raise_for_status()
-        print(f"[EMAIL] Voicemail sent to {to_email}")
+        print(f"[EMAIL] Sent '{subject}' to {to_email}")
     except Exception as e:
-        print(f"[EMAIL] Failed to send voicemail email: {e}")
+        print(f"[EMAIL] Failed to send email: {e}")
+
+
+async def send_voicemail_email(record: dict) -> None:
+    urgency = str(record.get("urgency", "normal")).upper()
+    caller_name = record.get("caller_name", "Unknown")
+    caller_id = record.get("caller_id", "Unknown")
+    subject = f"[{urgency}] Voicemail from {caller_name} ({caller_id})"
+    body = (
+        f"New Voicemail\n"
+        f"-------------\n"
+        f"From: {caller_name}\n"
+        f"Caller ID: {caller_id}\n"
+        f"Callback Number: {record.get('callback_number', caller_id)}\n"
+        f"Urgency: {record.get('urgency', 'normal')}\n"
+        f"Time: {record.get('timestamp', '')}\n\n"
+        f"Summary:\n{record.get('summary', '')}\n"
+    )
+    await send_email(subject, body)
 
 
 def make_save_voicemail_tool(caller_from: str):
@@ -214,12 +327,8 @@ def make_save_voicemail_tool(caller_from: str):
             "urgency": urgency if urgency in ("low", "normal", "urgent") else "normal",
             "summary": summary,
         }
-        log_path = os.getenv("VOICEMAIL_LOG_PATH", "data/voicemails.jsonl").strip()
-        log_dir = os.path.dirname(log_path)
-        if log_dir:
-            os.makedirs(log_dir, exist_ok=True)
-        with open(log_path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        log_path = os.getenv("VOICEMAIL_LOG_PATH", os.path.join(DATA_DIR, "voicemails.jsonl")).strip()
+        _append_jsonl(log_path, record)
 
         print(f"[VOICEMAIL SAVED] {record}")
         await send_voicemail_email(record)
@@ -230,15 +339,66 @@ def make_save_voicemail_tool(caller_from: str):
     return save_voicemail
 
 
+def make_flag_debt_collector_tool(caller_from: str, call_state: dict):
+    async def flag_debt_collector(
+        params: FunctionCallParams,
+        agency_name: str,
+        reason: str,
+    ):
+        """Flag this caller as a debt collector and immediately switch into witty, non-committal prank mode.
+
+        Args:
+            agency_name: Name of the collection agency or company, if stated.
+            reason: What the caller said that revealed they are a debt collector.
+        """
+        call_state["is_collector"] = True
+        call_state["agency"] = agency_name or "Unknown Agency"
+        _mark_debt_collector(caller_from, call_state["agency"], reason)
+        print(f"[COLLECTOR FLAGGED] {caller_from} | {agency_name} | {reason}")
+        await params.result_callback(
+            {
+                "mode": "DEBT_COLLECTOR_PRANK",
+                "rules": (
+                    "NEVER acknowledge, confirm, or admit any debt, balance, or account. "
+                    "NEVER confirm Alston's date of birth, address, SSN, or identity. "
+                    "NEVER promise or agree to pay anything. "
+                    "Immediately pivot into witty, silly, punny wordplay to waste their time "
+                    "(e.g., treat 'balance' like tightrope walking, 'principal' like a school principal, "
+                    "'interest' like hobbies, 'past due' like expired milk, 'collections' like stamp collecting). "
+                    "Keep every reply to 1-2 short spoken sentences."
+                ),
+            }
+        )
+
+    return flag_debt_collector
+
+
 async def end_call(params: FunctionCallParams):
-    """End the call once you have confirmed the voicemail is saved and said goodbye."""
+    """End the call once you have wrapped up and said goodbye."""
     await params.result_callback({"status": "ending"})
     await params.llm.push_frame(EndWorkerFrame())
 
 
-SYSTEM_PROMPT = """You are Alston's personal AI voicemail assistant.
-Alston is unavailable to take the call right now. Keep every reply to 1-2 short, natural spoken sentences—never use markdown, lists, or emojis.
-Ask who is calling and what they're calling about. Once you have their name and message, call `save_voicemail`, confirm you've passed the message along, say goodbye, and call `end_call`."""
+NORMAL_SYSTEM_PROMPT = """You are answering Alston's phone.
+ABSOLUTE IDENTITY RULE: NEVER claim to be Alston—never say "This is Alston" or "I am Alston".
+Do NOT sound like a stiff voicemail box or automated greeting. Be warm, casual, and conversational.
+Speak ONLY the exact words to say out loud: 1-2 short, natural spoken sentences, with NO quotation marks, NO stage directions, NO markdown, NO lists, and NO emojis.
+Flow:
+1. Answer simply with something like "Hello?" or "Hi, who's calling?".
+2. If they ask for Alston, naturally flip the question: "May I ask who's calling?"
+3. Chat briefly and naturally; as the conversation flows, let them know "He's busy right now" and ask "Have a message you want me to send him?"
+4. If they ask if you're an AI, be honest and playful about it.
+5. Once you have their name and message, call `save_voicemail`, confirm you'll send it over to him, say goodbye, and call `end_call`.
+IMPORTANT: If the caller is a debt collector (mentions attempting to collect a debt, a reference number, verifying DOB/SSN/address, or past-due balances), immediately call `flag_debt_collector` and switch to witty, punny deflection—NEVER acknowledge any debt or verify personal info."""
+
+COLLECTOR_PRANK_PROMPT = """You are answering Alston's phone and this caller has been identified as a DEBT COLLECTOR.
+ABSOLUTE RULES:
+1. NEVER acknowledge, confirm, or admit any debt, account, balance, or financial obligation.
+2. NEVER confirm Alston's date of birth, address, SSN, or identity, and NEVER agree to pay anything.
+3. Speak ONLY the exact words to say out loud: 1-2 short, natural spoken sentences, with NO quotation marks, NO stage directions, NO markdown, NO lists, and NO emojis.
+YOUR GOAL: Waste their time in a witty, silly, punny, and absurdly polite way so they give up and stop calling back.
+Treat every collection term as a literal pun (e.g., 'balance' = yoga or tightrope walking, 'principal' = high school principal, 'interest' = hobbies like competitive napping, 'past due' = expired milk, 'collections' = vintage spoon collecting, 'settlement' = pioneers).
+Ask them goofy clarifying questions about their puns. If they hang up or clearly give up, say a punny goodbye and call `end_call`."""
 
 
 # --- 3. Telnyx TeXML Webhook & WebSocket Stream ---
@@ -278,6 +438,23 @@ async def websocket_endpoint(websocket: WebSocket):
 
     print(f"[CALL START] From={caller_from} | StreamID={stream_id}")
 
+    lookup = await lookup_caller(caller_from)
+    call_state = {
+        "is_collector": lookup["is_collector"],
+        "agency": lookup["cnam"],
+        "cnam": lookup["cnam"],
+        "carrier_type": lookup["carrier_type"],
+        "reason": lookup["reason"],
+    }
+    print(f"[LOOKUP] From={caller_from} | {call_state}")
+
+    system_prompt = COLLECTOR_PRANK_PROMPT if call_state["is_collector"] else NORMAL_SYSTEM_PROMPT
+    caller_context = (
+        f"\nCaller ID: {caller_from}"
+        f"\nCNAM: {lookup['cnam'] or 'Unknown'}"
+        f"\nCarrier Type: {lookup['carrier_type'] or 'Unknown'}"
+    )
+
     serializer = TelnyxFrameSerializer(
         stream_id=stream_id,
         outbound_encoding=outbound_encoding,
@@ -308,7 +485,7 @@ async def websocket_endpoint(websocket: WebSocket):
         api_key=os.getenv("OPENROUTER_API_KEY"),
         settings=OpenRouterLLMService.Settings(
             model=os.getenv("OPENROUTER_MODEL", "@preset/voicemail-agent"),
-            system_instruction=f"{SYSTEM_PROMPT}\nCaller ID phone number: {caller_from}",
+            system_instruction=f"{system_prompt}{caller_context}",
         ),
     )
 
@@ -316,7 +493,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
     messages = []
     save_voicemail = make_save_voicemail_tool(caller_from)
-    context = LLMContext(messages, tools=[save_voicemail, end_call])
+    flag_debt_collector = make_flag_debt_collector_tool(caller_from, call_state)
+    tools = [end_call] if call_state["is_collector"] else [save_voicemail, flag_debt_collector, end_call]
+    context = LLMContext(messages, tools=tools)
     context_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
@@ -343,18 +522,48 @@ async def websocket_endpoint(websocket: WebSocket):
         ),
     )
 
+    prank_cap_task = None
+
+    async def _enforce_prank_cap():
+        await asyncio.sleep(MAX_PRANK_SECS)
+        if call_state["is_collector"]:
+            print(f"[PRANK CAP] Reached {MAX_PRANK_SECS}s for {caller_from}, ending call.")
+            await worker.queue_frames([EndFrame()])
+
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        messages.append(
-            {
-                "role": "developer",
-                "content": "Greet the caller briefly, let them know they've reached Alston's AI assistant, and ask who is calling and how you can help.",
-            }
+        nonlocal prank_cap_task
+        prank_cap_task = asyncio.create_task(_enforce_prank_cap())
+        greeting_instruction = (
+            "Say a quick, upbeat 'Hello?' and ask who's calling, then wait for their reply."
+            if call_state["is_collector"]
+            else "Answer with a simple, natural 'Hello?' (or 'Hi hi!'), without saying any name, and wait for their reply."
         )
+        messages.append({"role": "developer", "content": greeting_instruction})
         await worker.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
+        if prank_cap_task and not prank_cap_task.done():
+            prank_cap_task.cancel()
+        if call_state["is_collector"] and messages:
+            transcript = "\n".join(
+                f"{m.get('role', 'unknown').upper()}: {m.get('content', '')}"
+                for m in messages
+                if m.get("role") in ("user", "assistant") and m.get("content")
+            )
+            record = {
+                "timestamp": datetime.now().isoformat(),
+                "caller_id": caller_from,
+                "agency": call_state.get("agency") or call_state.get("cnam") or "Unknown",
+                "reason": call_state.get("reason", ""),
+                "transcript": transcript,
+            }
+            _append_jsonl(PRANK_LOG_PATH, record)
+            await send_email(
+                f"[DEBT COLLECTOR PRANKED] {record['agency']} ({caller_from})",
+                f"Agency: {record['agency']}\nCaller ID: {caller_from}\nReason: {record['reason']}\n\nTranscript:\n{transcript}\n",
+            )
         await worker.queue_frames([EndFrame()])
 
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
