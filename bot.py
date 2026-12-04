@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     LLMRunFrame,
+    LLMSetToolsFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
@@ -38,10 +39,21 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
+from pipecat.turns.user_mute import MuteUntilFirstBotCompleteUserMuteStrategy
 from pipecat.workers.runner import WorkerRunner
+
+from dashboard import (
+    CONTACTS_PATH,
+    DEBT_COLLECTORS_PATH,
+    LOOKUP_CACHE_PATH,
+    PRANK_LOG_PATH,
+    normalize_phone,
+    router as dashboard_router,
+)
 
 load_dotenv()
 app = FastAPI()
+app.include_router(dashboard_router)
 
 
 # --- 1. Hybrid TTS: Fish Audio s3-pro-free with automatic Pocket-TTS fallback ---
@@ -113,8 +125,14 @@ class FishWithPocketFallbackTTS(TTSService):
     async def run_tts(
         self, text: str, context_id: str
     ) -> AsyncGenerator[Frame, None]:
-        # Strip asterisk stage directions (e.g. *waits*) and stray quotes before speaking
-        cleaned = re.sub(r"\*[^*]+\*", "", text).strip().strip('"').strip()
+        # Strip stage directions (e.g. *waits*) and stray asterisks/quotes before speaking
+        cleaned = re.sub(
+            r"\*\s*(?:waits|laughs|sighs|pauses|chuckles|smiles|groans)[^*]*\*",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        cleaned = cleaned.replace("*", "").strip().strip('"').strip()
         if not cleaned:
             return
 
@@ -200,33 +218,51 @@ def _mark_debt_collector(phone: str, agency: str, reason: str) -> None:
 
 
 async def lookup_caller(phone: str) -> dict:
-    """Check local collector list, lookup cache, and Telnyx Number Lookup API."""
+    """Check contacts, local collector list, lookup cache, and Telnyx Number Lookup API."""
     if not phone or phone == "Unknown":
-        return {"is_collector": False, "cnam": "", "carrier_type": "", "reason": ""}
+        return {"is_collector": False, "cnam": "", "carrier_type": "", "reason": "", "contact_name": "", "contact_notes": ""}
+
+    norm = normalize_phone(phone)
+    contacts = _load_json(CONTACTS_PATH)
+    contact = contacts.get(norm) or contacts.get(phone)
+    if contact:
+        return {
+            "is_collector": False,
+            "cnam": contact.get("name", ""),
+            "carrier_type": "",
+            "reason": "Known contact",
+            "contact_name": contact.get("name", ""),
+            "contact_notes": contact.get("notes", ""),
+        }
 
     collectors = _load_json(DEBT_COLLECTORS_PATH)
-    if phone in collectors:
-        info = collectors[phone]
+    if norm in collectors or phone in collectors:
+        info = collectors.get(norm) or collectors.get(phone)
         return {
             "is_collector": True,
             "cnam": info.get("agency", ""),
             "carrier_type": "",
             "reason": f"Previously flagged: {info.get('reason', 'debt collector')}",
+            "contact_name": "",
+            "contact_notes": "",
         }
 
     cache = _load_json(LOOKUP_CACHE_PATH)
-    if phone in cache:
-        return cache[phone]
+    if norm in cache or phone in cache:
+        cached = cache.get(norm) or cache.get(phone)
+        cached.setdefault("contact_name", "")
+        cached.setdefault("contact_notes", "")
+        return cached
 
     api_key = os.getenv("TELNYX_API_KEY", "").strip()
     if not api_key:
-        return {"is_collector": False, "cnam": "", "carrier_type": "", "reason": ""}
+        return {"is_collector": False, "cnam": "", "carrier_type": "", "reason": "", "contact_name": "", "contact_notes": ""}
 
-    result = {"is_collector": False, "cnam": "", "carrier_type": "", "reason": ""}
+    result = {"is_collector": False, "cnam": "", "carrier_type": "", "reason": "", "contact_name": "", "contact_notes": ""}
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             resp = await client.get(
-                f"https://api.telnyx.com/v2/number_lookup/{phone}",
+                f"https://api.telnyx.com/v2/number_lookup/{norm}",
                 params=[("type", "carrier"), ("type", "caller-name")],
                 headers={"Authorization": f"Bearer {api_key}"},
             )
@@ -240,11 +276,13 @@ async def lookup_caller(phone: str) -> dict:
                     "cnam": cnam,
                     "carrier_type": carrier_type,
                     "reason": f"CNAM matched '{match.group(0)}'" if match else "",
+                    "contact_name": "",
+                    "contact_notes": "",
                 }
-                cache[phone] = result
+                cache[norm] = result
                 _save_json(LOOKUP_CACHE_PATH, cache)
                 if result["is_collector"]:
-                    _mark_debt_collector(phone, cnam, result["reason"])
+                    _mark_debt_collector(norm, cnam, result["reason"])
     except Exception as e:
         print(f"[LOOKUP] Telnyx lookup failed for {phone}: {e}")
 
@@ -333,7 +371,10 @@ def make_save_voicemail_tool(caller_from: str):
         print(f"[VOICEMAIL SAVED] {record}")
         await send_voicemail_email(record)
         await params.result_callback(
-            {"status": "saved", "message": "Voicemail logged and emailed to Alston."}
+            {
+                "status": "saved",
+                "message": "Voicemail logged and emailed to Alston. Now say a brief goodbye and immediately call end_call in the same response.",
+            }
         )
 
     return save_voicemail
@@ -353,13 +394,15 @@ def make_flag_debt_collector_tool(caller_from: str, call_state: dict):
         """
         call_state["is_collector"] = True
         call_state["agency"] = agency_name or "Unknown Agency"
-        _mark_debt_collector(caller_from, call_state["agency"], reason)
+        _mark_debt_collector(normalize_phone(caller_from), call_state["agency"], reason)
         print(f"[COLLECTOR FLAGGED] {caller_from} | {agency_name} | {reason}")
+        await params.llm.push_frame(LLMSetToolsFrame(tools=[end_call]))
         await params.result_callback(
             {
                 "mode": "DEBT_COLLECTOR_PRANK",
                 "rules": (
                     "NEVER acknowledge, confirm, or admit any debt, balance, or account. "
+                    "NEVER say the words 'debt', 'unpaid', or 'owed', even as a joke. "
                     "NEVER confirm Alston's date of birth, address, SSN, or identity. "
                     "NEVER promise or agree to pay anything. "
                     "Immediately pivot into witty, silly, punny wordplay to waste their time "
@@ -394,8 +437,9 @@ IMPORTANT: If the caller is a debt collector (mentions attempting to collect a d
 COLLECTOR_PRANK_PROMPT = """You are answering Alston's phone and this caller has been identified as a DEBT COLLECTOR.
 ABSOLUTE RULES:
 1. NEVER acknowledge, confirm, or admit any debt, account, balance, or financial obligation.
-2. NEVER confirm Alston's date of birth, address, SSN, or identity, and NEVER agree to pay anything.
-3. Speak ONLY the exact words to say out loud: 1-2 short, natural spoken sentences, with NO quotation marks, NO stage directions, NO markdown, NO lists, and NO emojis.
+2. NEVER say the words "debt", "unpaid", or "owed", even as a joke.
+3. NEVER confirm Alston's date of birth, address, SSN, or identity, and NEVER agree to pay anything.
+4. Speak ONLY the exact words to say out loud: 1-2 short, natural spoken sentences, with NO quotation marks, NO stage directions, NO markdown, NO lists, and NO emojis.
 YOUR GOAL: Waste their time in a witty, silly, punny, and absurdly polite way so they give up and stop calling back.
 Treat every collection term as a literal pun (e.g., 'balance' = yoga or tightrope walking, 'principal' = high school principal, 'interest' = hobbies like competitive napping, 'past due' = expired milk, 'collections' = vintage spoon collecting, 'settlement' = pioneers).
 Ask them goofy clarifying questions about their puns. If they hang up or clearly give up, say a punny goodbye and call `end_call`."""
@@ -454,6 +498,10 @@ async def websocket_endpoint(websocket: WebSocket):
         f"\nCNAM: {lookup['cnam'] or 'Unknown'}"
         f"\nCarrier Type: {lookup['carrier_type'] or 'Unknown'}"
     )
+    if lookup.get("contact_name"):
+        caller_context += f"\nKnown Contact Name: {lookup['contact_name']}"
+        if lookup.get("contact_notes"):
+            caller_context += f"\nContact Notes: {lookup['contact_notes']}"
 
     serializer = TelnyxFrameSerializer(
         stream_id=stream_id,
@@ -478,6 +526,7 @@ async def websocket_endpoint(websocket: WebSocket):
         settings=GroqSTTService.Settings(
             model="whisper-large-v3-turbo",
             language=Language.EN,
+            prompt="Phone call conversation.",
         ),
     )
 
@@ -498,7 +547,11 @@ async def websocket_endpoint(websocket: WebSocket):
     context = LLMContext(messages, tools=tools)
     context_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=SileroVADAnalyzer(),
+            user_mute_strategies=[MuteUntilFirstBotCompleteUserMuteStrategy()],
+            user_idle_timeout=15.0,
+        ),
     )
 
     pipeline = Pipeline(
@@ -544,6 +597,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
+        await worker.queue_frames([EndFrame()])
+
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await runner.add_workers(worker)
+    try:
+        await runner.run()
+    finally:
         if prank_cap_task and not prank_cap_task.done():
             prank_cap_task.cancel()
         if call_state["is_collector"] and messages:
@@ -564,11 +624,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 f"[DEBT COLLECTOR PRANKED] {record['agency']} ({caller_from})",
                 f"Agency: {record['agency']}\nCaller ID: {caller_from}\nReason: {record['reason']}\n\nTranscript:\n{transcript}\n",
             )
-        await worker.queue_frames([EndFrame()])
-
-    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
-    await runner.add_workers(worker)
-    await runner.run()
 
 
 if __name__ == "__main__":
