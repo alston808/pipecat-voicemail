@@ -10,6 +10,7 @@ from fastapi.responses import Response
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     EndFrame,
+    EndWorkerFrame,
     ErrorFrame,
     Frame,
     LLMRunFrame,
@@ -18,20 +19,24 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.pipeline.task import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
 )
 from pipecat.serializers.telnyx import TelnyxFrameSerializer
 from pipecat.services.groq.stt import GroqSTTService
+from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openrouter.llm import OpenRouterLLMService
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
+from pipecat.transcriptions.language import Language
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
+from pipecat.workers.runner import WorkerRunner
 
 load_dotenv()
 app = FastAPI()
@@ -40,10 +45,20 @@ app = FastAPI()
 # --- 1. Hybrid TTS: Fish Audio s3-pro-free with automatic Pocket-TTS fallback ---
 class FishWithPocketFallbackTTS(TTSService):
     def __init__(self, **kwargs):
-        super().__init__(sample_rate=24000, **kwargs)
+        fish_model = os.getenv("FISH_MODEL", "s3-pro-free").strip()
+        fish_ref = os.getenv("FISH_REFERENCE_ID", "").strip()
+        super().__init__(
+            sample_rate=24000,
+            settings=TTSSettings(
+                model=fish_model,
+                voice=fish_ref or None,
+                language=None,
+            ),
+            **kwargs,
+        )
         self.fish_key = os.getenv("FISH_API_KEY", "").strip()
-        self.fish_model = os.getenv("FISH_MODEL", "s3-pro-free").strip()
-        self.fish_ref = os.getenv("FISH_REFERENCE_ID", "").strip()
+        self.fish_model = fish_model
+        self.fish_ref = fish_ref
 
         self.pocket_url = os.getenv(
             "POCKET_TTS_URL", "https://tts.alstonalbarado.tech/v1/audio/speech"
@@ -93,8 +108,10 @@ class FishWithPocketFallbackTTS(TTSService):
                 if chunk:
                     yield chunk
 
-    async def run_tts(self, text: str) -> AsyncGenerator[Frame, None]:
-        yield TTSStartedFrame()
+    async def run_tts(
+        self, text: str, context_id: str
+    ) -> AsyncGenerator[Frame, None]:
+        yield TTSStartedFrame(context_id=context_id)
         streamed = False
 
         if self.fish_key:
@@ -102,7 +119,10 @@ class FishWithPocketFallbackTTS(TTSService):
                 async for pcm_bytes in self._stream_fish(text):
                     streamed = True
                     yield TTSAudioRawFrame(
-                        audio=pcm_bytes, sample_rate=24000, num_channels=1
+                        audio=pcm_bytes,
+                        sample_rate=24000,
+                        num_channels=1,
+                        context_id=context_id,
                     )
             except Exception as e:
                 print(f"[TTS] Fish Audio failed ({e}), failing over to Pocket-TTS...")
@@ -111,13 +131,16 @@ class FishWithPocketFallbackTTS(TTSService):
             try:
                 async for pcm_bytes in self._stream_pocket(text):
                     yield TTSAudioRawFrame(
-                        audio=pcm_bytes, sample_rate=24000, num_channels=1
+                        audio=pcm_bytes,
+                        sample_rate=24000,
+                        num_channels=1,
+                        context_id=context_id,
                     )
             except Exception as e:
                 print(f"[TTS] Pocket-TTS fallback also failed: {e}")
                 yield ErrorFrame(f"All TTS backends failed: {e}")
 
-        yield TTSStoppedFrame()
+        yield TTSStoppedFrame(context_id=context_id)
 
 
 # --- 2. Agentic Voicemail Tool & Brevo Email Delivery ---
@@ -169,54 +192,53 @@ async def send_voicemail_email(record: dict) -> None:
 
 def make_save_voicemail_tool(caller_from: str):
     async def save_voicemail(
-        function_name, tool_call_id, args, llm, context, result_callback
+        params: FunctionCallParams,
+        caller_name: str,
+        summary: str,
+        callback_number: str = "",
+        urgency: str = "normal",
     ):
+        """Save a structured voicemail message once you have the caller's name and reason for calling.
+
+        Args:
+            caller_name: The name of the person calling.
+            summary: A concise summary of why they are calling and their message.
+            callback_number: Phone number to call back, if different from caller ID.
+            urgency: Urgency level: "low", "normal", or "urgent".
+        """
         record = {
             "timestamp": datetime.now().isoformat(),
             "caller_id": caller_from,
-            "caller_name": args.get("caller_name", "Unknown"),
-            "callback_number": args.get("callback_number", caller_from),
-            "urgency": args.get("urgency", "normal"),
-            "summary": args.get("summary", ""),
+            "caller_name": caller_name or "Unknown",
+            "callback_number": callback_number or caller_from,
+            "urgency": urgency if urgency in ("low", "normal", "urgent") else "normal",
+            "summary": summary,
         }
-        with open("voicemails.jsonl", "a") as f:
+        log_path = os.getenv("VOICEMAIL_LOG_PATH", "data/voicemails.jsonl").strip()
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        with open(log_path, "a") as f:
             f.write(json.dumps(record) + "\n")
 
         print(f"[VOICEMAIL SAVED] {record}")
         await send_voicemail_email(record)
-        await result_callback(
+        await params.result_callback(
             {"status": "saved", "message": "Voicemail logged and emailed to Alston."}
         )
 
     return save_voicemail
 
 
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "save_voicemail",
-            "description": "Save a structured voicemail message once you have the caller's name and reason for calling.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "caller_name": {"type": "string"},
-                    "callback_number": {"type": "string"},
-                    "summary": {"type": "string"},
-                    "urgency": {
-                        "type": "string",
-                        "enum": ["low", "normal", "urgent"],
-                    },
-                },
-                "required": ["caller_name", "summary"],
-            },
-        },
-    }
-]
+async def end_call(params: FunctionCallParams):
+    """End the call once you have confirmed the voicemail is saved and said goodbye."""
+    await params.result_callback({"status": "ending"})
+    await params.llm.push_frame(EndWorkerFrame())
+
 
 SYSTEM_PROMPT = """You are Alston's personal AI voicemail assistant.
 Alston is unavailable to take the call right now. Keep every reply to 1-2 short, natural spoken sentences—never use markdown, lists, or emojis.
-Ask who is calling and what they're calling about. Once you have their name and message, call `save_voicemail`, confirm you've passed the message along, and say goodbye."""
+Ask who is calling and what they're calling about. Once you have their name and message, call `save_voicemail`, confirm you've passed the message along, say goodbye, and call `end_call`."""
 
 
 # --- 3. Telnyx TeXML Webhook & WebSocket Stream ---
@@ -270,35 +292,35 @@ async def websocket_endpoint(websocket: WebSocket):
             audio_in_enabled=True,
             audio_out_enabled=True,
             add_wav_header=False,
-            vad_enabled=True,
-            vad_analyzer=SileroVADAnalyzer(),
-            vad_audio_passthrough=True,
             serializer=serializer,
         ),
     )
 
     stt = GroqSTTService(
         api_key=os.getenv("GROQ_API_KEY"),
-        model="whisper-large-v3-turbo",
-        language="en",
+        settings=GroqSTTService.Settings(
+            model="whisper-large-v3-turbo",
+            language=Language.EN,
+        ),
     )
 
     llm = OpenRouterLLMService(
         api_key=os.getenv("OPENROUTER_API_KEY"),
-        model=os.getenv("OPENROUTER_MODEL", "@preset/voicemail-agent"),
+        settings=OpenRouterLLMService.Settings(
+            model=os.getenv("OPENROUTER_MODEL", "@preset/voicemail-agent"),
+            system_instruction=f"{SYSTEM_PROMPT}\nCaller ID phone number: {caller_from}",
+        ),
     )
-    llm.register_function("save_voicemail", make_save_voicemail_tool(caller_from))
 
     tts = FishWithPocketFallbackTTS()
 
-    messages = [
-        {
-            "role": "system",
-            "content": f"{SYSTEM_PROMPT}\nCaller ID phone number: {caller_from}",
-        }
-    ]
-    context = LLMContext(messages, TOOLS)
-    context_aggregator = LLMContextAggregatorPair(context)
+    messages = []
+    save_voicemail = make_save_voicemail_tool(caller_from)
+    context = LLMContext(messages, tools=[save_voicemail, end_call])
+    context_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+    )
 
     pipeline = Pipeline(
         [
@@ -312,7 +334,7 @@ async def websocket_endpoint(websocket: WebSocket):
         ]
     )
 
-    task = PipelineTask(
+    worker = PipelineWorker(
         pipeline,
         params=PipelineParams(
             audio_in_sample_rate=8000,
@@ -325,18 +347,19 @@ async def websocket_endpoint(websocket: WebSocket):
     async def on_client_connected(transport, client):
         messages.append(
             {
-                "role": "system",
+                "role": "developer",
                 "content": "Greet the caller briefly, let them know they've reached Alston's AI assistant, and ask who is calling and how you can help.",
             }
         )
-        await task.queue_frames([LLMRunFrame()])
+        await worker.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
-        await task.queue_frames([EndFrame()])
+        await worker.queue_frames([EndFrame()])
 
-    runner = PipelineRunner()
-    await runner.run(task)
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await runner.add_workers(worker)
+    await runner.run()
 
 
 if __name__ == "__main__":
