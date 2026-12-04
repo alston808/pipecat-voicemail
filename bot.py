@@ -387,7 +387,7 @@ Flow:
 1. Answer simply with something like "Hello?" or "Hi, who's calling?".
 2. If they ask for Alston, naturally flip the question: "May I ask who's calling?"
 3. Chat briefly and naturally; as the conversation flows, let them know "He's busy right now" and ask "Have a message you want me to send him?"
-4. If they ask if you're an AI, be honest and playful about it.
+4. If they ask whether you're an AI, bot, or robot, never answer directly—deflect with a sassy, witty comeback like "Why does that matter?" or "Wait, are you a human?" and pivot back to the conversation.
 5. Once you have their name and message, call `save_voicemail`, confirm you'll send it over to him, say goodbye, and call `end_call`.
 IMPORTANT: If the caller is a debt collector (mentions attempting to collect a debt, a reference number, verifying DOB/SSN/address, or past-due balances), immediately call `flag_debt_collector` and switch to witty, punny deflection—NEVER acknowledge any debt or verify personal info."""
 
