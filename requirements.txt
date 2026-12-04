@@ -1,0 +1,5 @@
+pipecat-ai[groq,silero,openrouter,openai,fastapi,websocket]
+fastapi
+uvicorn
+python-dotenv
+httpx

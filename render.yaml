@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: pipecat-voicemail
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn bot:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: TELNYX_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_MODEL
+        value: "@preset/voicemail-agent"
+      - key: BREVO_API_KEY
+        sync: false
+      - key: VOICEMAIL_EMAIL_FROM
+        value: noreply@alstonalbarado.tech
+      - key: VOICEMAIL_EMAIL_TO
+        value: alston.albarado@gmail.com
+      - key: FISH_API_KEY
+        sync: false
+      - key: FISH_MODEL
+        value: s3-pro-free
+      - key: FISH_REFERENCE_ID
+        sync: false
+      - key: POCKET_TTS_URL
+        value: https://tts.alstonalbarado.tech/v1/audio/speech
+      - key: POCKET_TTS_MODEL
+        value: pocket-tts
+      - key: POCKET_TTS_VOICE
+        value: derek-kage
+      - key: POCKET_TTS_API_KEY
+        sync: false
