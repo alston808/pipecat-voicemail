@@ -175,6 +175,11 @@ DEBT_COLLECTORS_PATH = os.path.join(DATA_DIR, "debt_collectors.json")
 PRANK_LOG_PATH = os.path.join(DATA_DIR, "prank_transcripts.jsonl")
 MAX_PRANK_SECS = int(os.getenv("MAX_PRANK_SECS", "240"))
 
+GOODBYE_RE = re.compile(
+    r"\b(bye|goodbye|have a good one|talk to you later|catch you later|see ya)\b",
+    re.IGNORECASE,
+)
+
 COLLECTOR_CNAM_RE = re.compile(
     r"\b("
     r"MCM|PRA\s*GROUP|ERC|IC\s*SYSTEM|MIDLAND|PORTFOLIO|CAVALRY|LVNV|ENCORE|"
@@ -341,7 +346,7 @@ async def send_voicemail_email(record: dict) -> None:
     await send_email(subject, body)
 
 
-def make_save_voicemail_tool(caller_from: str):
+def make_save_voicemail_tool(caller_from: str, call_state: dict):
     async def save_voicemail(
         params: FunctionCallParams,
         caller_name: str,
@@ -369,6 +374,7 @@ def make_save_voicemail_tool(caller_from: str):
         _append_jsonl(log_path, record)
 
         print(f"[VOICEMAIL SAVED] {record}")
+        call_state["voicemail_saved"] = True
         await send_voicemail_email(record)
         await params.result_callback(
             {
@@ -431,7 +437,8 @@ Flow:
 2. If they ask for Alston, naturally flip the question: "May I ask who's calling?"
 3. Chat briefly and naturally; as the conversation flows, let them know "He's busy right now" and ask "Have a message you want me to send him?"
 4. If they ask whether you're an AI, bot, or robot, never answer directly—deflect with a sassy, witty comeback like "Why does that matter?" or "Wait, are you a human?" and pivot back to the conversation.
-5. Once you have their name and message, call `save_voicemail`, confirm you'll send it over to him, say goodbye, and call `end_call`.
+5. Once you have their name and message, you MUST actually call `save_voicemail` BEFORE saying you've saved or sent it—never claim you saved a message without calling `save_voicemail`. Then say goodbye and call `end_call`.
+6. Whenever the caller says goodbye or you say bye, you MUST call `end_call` immediately.
 IMPORTANT: If the caller is a debt collector (mentions attempting to collect a debt, a reference number, verifying DOB/SSN/address, or past-due balances), immediately call `flag_debt_collector` and switch to witty, punny deflection—NEVER acknowledge any debt or verify personal info."""
 
 COLLECTOR_PRANK_PROMPT = """You are answering Alston's phone and this caller has been identified as a DEBT COLLECTOR.
@@ -489,6 +496,8 @@ async def websocket_endpoint(websocket: WebSocket):
         "cnam": lookup["cnam"],
         "carrier_type": lookup["carrier_type"],
         "reason": lookup["reason"],
+        "voicemail_saved": False,
+        "ending": False,
     }
     print(f"[LOOKUP] From={caller_from} | {call_state}")
 
@@ -541,7 +550,7 @@ async def websocket_endpoint(websocket: WebSocket):
     tts = FishWithPocketFallbackTTS()
 
     messages = []
-    save_voicemail = make_save_voicemail_tool(caller_from)
+    save_voicemail = make_save_voicemail_tool(caller_from, call_state)
     flag_debt_collector = make_flag_debt_collector_tool(caller_from, call_state)
     tools = [end_call] if call_state["is_collector"] else [save_voicemail, flag_debt_collector, end_call]
     context = LLMContext(messages, tools=tools)
@@ -581,6 +590,23 @@ async def websocket_endpoint(websocket: WebSocket):
         await asyncio.sleep(MAX_PRANK_SECS)
         if call_state["is_collector"]:
             print(f"[PRANK CAP] Reached {MAX_PRANK_SECS}s for {caller_from}, ending call.")
+            await worker.queue_frames([EndFrame()])
+
+    @context_aggregator.assistant().event_handler("on_assistant_turn_stopped")
+    async def on_assistant_turn_stopped(aggregator, message):
+        if call_state["ending"]:
+            return
+        content = getattr(message, "content", "") or ""
+        if call_state["voicemail_saved"] or GOODBYE_RE.search(content):
+            call_state["ending"] = True
+            print(f"[AUTO HANGUP] Assistant finished turn ({content!r}), ending call.")
+            await worker.queue_frames([EndWorkerFrame()])
+
+    @context_aggregator.user().event_handler("on_user_turn_idle")
+    async def on_user_turn_idle(aggregator):
+        if not call_state["ending"]:
+            call_state["ending"] = True
+            print(f"[IDLE TIMEOUT] Caller {caller_from} idle, ending call.")
             await worker.queue_frames([EndFrame()])
 
     @transport.event_handler("on_client_connected")
